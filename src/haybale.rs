@@ -215,8 +215,8 @@ pub fn run_haybale_batch(
             let hash = hex::encode(Sha256::digest(&raw_bytes));
             let sha_short = hash[..12.min(hash.len())].to_string();
 
-            let img = image::load_from_memory(&raw_bytes)
-                .map_err(|e| (df.abs_path.clone(), format!("Decode failed: {e}"), false))?;
+            let img = crate::avif_decode::load_image(&raw_bytes)
+                .map_err(|e| (df.abs_path.clone(), format!("Decode failed: {e:#}"), false))?;
             let (orig_w, orig_h) = img.dimensions();
             let (tile, has_alpha) = render_tile(&img, opts);
             let orig_name = df

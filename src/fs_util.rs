@@ -22,7 +22,7 @@ pub enum FileKind {
 }
 
 pub const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "ico",
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "ico", "avif",
 ];
 
 pub const TEXT_EXTS: &[&str] = &[
