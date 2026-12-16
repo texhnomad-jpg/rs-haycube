@@ -1,0 +1,28 @@
+[package]
+name = "haycube"
+version = "0.1.0"
+edition = "2021"
+description = "Drag-and-drop file cruncher: packs images into 5x5/10x10 256px AVIF Haybale atlases and collates text/tiny files into solid-compressed Sugarcube archives with notes & Recycle Bin support."
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+eframe = "0.31"
+egui = "0.31"
+flate2 = "1.0"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "avif"] }
+rayon = "1.10"
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+trash = "5.1"
+walkdir = "2.5"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
