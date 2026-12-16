@@ -140,7 +140,14 @@ pub fn summarize(r: &BatchReport) -> Vec<String> {
         out.push(format!("Sent {} original(s) to the Recycle Bin", r.trashed_count));
     }
     if !r.skipped.is_empty() {
-        out.push(format!("Skipped {} file(s)", r.skipped.len()));
+        out.push(format!("Skipped {} file(s):", r.skipped.len()));
+        for (p, why) in r.skipped.iter().take(15) {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("?");
+            out.push(format!("  {name}: {why}"));
+        }
+        if r.skipped.len() > 15 {
+            out.push(format!("  ...and {} more", r.skipped.len() - 15));
+        }
     }
     for (p, e) in &r.errors {
         out.push(format!("ERROR {}: {e}", p.display()));

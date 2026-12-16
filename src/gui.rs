@@ -16,6 +16,10 @@ pub struct HayCubeApp {
     progress: Option<(usize, usize, String)>,
     log: Vec<String>,
     report: Option<BatchReport>,
+    auto_process: bool,
+    run_count: usize,
+    rerun: bool,
+    elevated: bool,
 }
 
 impl HayCubeApp {
@@ -30,6 +34,10 @@ impl HayCubeApp {
             progress: None,
             log: Vec::new(),
             report: None,
+            auto_process: true,
+            run_count: 0,
+            rerun: false,
+            elevated: crate::is_elevated(),
         }
     }
 
@@ -58,10 +66,19 @@ impl HayCubeApp {
         self.running = true;
         self.report = None;
         self.progress = None;
-        self.log.clear();
+        self.run_count = inputs.len();
+        self.stage = "Starting...".into();
 
         std::thread::spawn(move || {
-            let report = pipeline::run_batch(&inputs, &opts, Some(&tx));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pipeline::run_batch(&inputs, &opts, Some(&tx))
+            }));
+            let report = result.unwrap_or_else(|_| {
+                let mut r = BatchReport::default();
+                r.errors
+                    .push((PathBuf::new(), "Internal error while processing".to_string()));
+                r
+            });
             let _ = tx.send(ProgressUpdate::Finished(report));
             ctx2.request_repaint();
         });
@@ -91,6 +108,11 @@ impl HayCubeApp {
             self.log.push("---- Done ----".into());
             self.log.extend(summarize(&r));
             self.report = Some(r);
+            let n = self.run_count.min(self.inputs.len());
+            self.inputs.drain(..n);
+            if self.auto_process && !self.inputs.is_empty() {
+                self.rerun = true;
+            }
         }
     }
 
@@ -143,7 +165,18 @@ impl HayCubeApp {
 
 impl eframe::App for HayCubeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui_frame(ctx);
+    }
+}
+
+impl HayCubeApp {
+    pub fn ui_frame(&mut self, ctx: &egui::Context) {
         self.poll();
+        if self.rerun && !self.running {
+            self.rerun = false;
+            self.log.push("---- Next batch ----".into());
+            self.start(ctx);
+        }
         if self.running {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -155,14 +188,30 @@ impl eframe::App for HayCubeApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() && !self.running {
+        if !dropped.is_empty() {
+            let n = dropped.len();
             self.add_inputs(dropped);
+            if self.auto_process && !self.running {
+                if !self.log.is_empty() {
+                    self.log.push("---- New batch ----".into());
+                }
+                self.start(ctx);
+            }
+            self.log.push(format!("Added {n} dropped item(s)."));
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("HayCube");
             ui.label("Haybale packs images into AVIF grids. Sugarcube packs text and tiny files.");
+            if self.elevated {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 120, 40),
+                    "Running as administrator: Windows blocks drag and drop from normal windows \
+                     (you'll see a \"no\" cursor). Restart HayCube without admin rights, or use \
+                     the Add buttons.",
+                );
+            }
             ui.add_space(6.0);
 
             // Drop zone
@@ -179,7 +228,11 @@ impl eframe::App for HayCubeApp {
                         ui.label(if hovering {
                             "Release to add"
                         } else {
-                            "Drop files or folders here"
+                            if self.auto_process {
+                                "Drop files or folders here (packed automatically)"
+                            } else {
+                                "Drop files or folders here (then press Process)"
+                            }
                         });
                     });
                 });
@@ -234,6 +287,7 @@ impl eframe::App for HayCubeApp {
                     ui.selectable_value(&mut self.opts.grid, GridSize::Grid10x10, GridSize::Grid10x10.label());
                 });
 
+                ui.checkbox(&mut self.auto_process, "Start packing as soon as files are dropped");
                 ui.checkbox(
                     &mut self.opts.send_to_trash,
                     "Send originals to the Recycle Bin after packing",
@@ -294,6 +348,7 @@ impl eframe::App for HayCubeApp {
                     .add_enabled(can_go, egui::Button::new("Process"))
                     .clicked()
                 {
+                    self.log.clear();
                     self.start(ctx);
                 }
                 if self.running {
@@ -317,5 +372,50 @@ impl eframe::App for HayCubeApp {
                     }
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_folder_queues_and_packs_it() {
+        let dir = std::env::temp_dir().join(format!("haycube_gui_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.ahk"), "#NoEnv\n".repeat(50)).unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "hello\n".repeat(50)).unwrap();
+        std::fs::write(dir.join("c.avif"), b"not really").unwrap();
+
+        let mut app = HayCubeApp::new(vec![]);
+        let ctx = egui::Context::default();
+
+        let drop = egui::RawInput {
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(dir.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(drop, |ctx| app.ui_frame(ctx));
+        assert!(app.running || app.report.is_some(), "drop should start a batch");
+
+        for _ in 0..100 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui_frame(ctx));
+            if app.report.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let r = app.report.as_ref().expect("batch should finish");
+        assert_eq!(r.text_files_packed, 2, "log: {:?}", app.log);
+        assert_eq!(r.sugarcube_outputs.len(), 1);
+        assert!(
+            r.skipped.iter().any(|(p, _)| p.ends_with("c.avif")),
+            "avif should be reported as skipped"
+        );
+        assert!(app.inputs.is_empty(), "processed items leave the queue");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
