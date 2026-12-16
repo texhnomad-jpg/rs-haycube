@@ -417,7 +417,16 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.ahk"), "#NoEnv\n".repeat(50)).unwrap();
         std::fs::write(dir.join("sub/b.txt"), "hello\n".repeat(50)).unwrap();
-        std::fs::write(dir.join("c.avif"), b"not really").unwrap();
+        {
+            use image::codecs::avif::AvifEncoder;
+            use image::{ExtendedColorType, ImageEncoder};
+            let px = vec![200u8; 64 * 64 * 3];
+            let mut out = Vec::new();
+            AvifEncoder::new_with_speed_quality(&mut out, 10, 80)
+                .write_image(&px, 64, 64, ExtendedColorType::Rgb8)
+                .unwrap();
+            std::fs::write(dir.join("c.avif"), out).unwrap();
+        }
 
         let mut app = HayCubeApp::new(vec![]);
         let ctx = egui::Context::default();
@@ -432,7 +441,7 @@ mod tests {
         let _ = ctx.run(drop, |ctx| app.ui_frame(ctx));
         assert!(app.running || app.report.is_some(), "drop should start a batch");
 
-        for _ in 0..100 {
+        for _ in 0..1200 {
             let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui_frame(ctx));
             if app.report.is_some() {
                 break;
@@ -442,10 +451,8 @@ mod tests {
         let r = app.report.as_ref().expect("batch should finish");
         assert_eq!(r.text_files_packed, 2, "log: {:?}", app.log);
         assert_eq!(r.sugarcube_outputs.len(), 1);
-        assert!(
-            r.skipped.iter().any(|(p, _)| p.ends_with("c.avif")),
-            "avif should be reported as skipped"
-        );
+        assert_eq!(r.images_packed, 1, "existing AVIF should be packed into a Haybale: {:?}", app.log);
+        assert!(!r.haybale_outputs.is_empty());
         assert!(app.inputs.is_empty(), "processed items leave the queue");
         let _ = std::fs::remove_dir_all(&dir);
     }

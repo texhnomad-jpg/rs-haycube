@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
+mod avif_decode;
 mod fs_util;
 mod gui;
 mod haybale;
