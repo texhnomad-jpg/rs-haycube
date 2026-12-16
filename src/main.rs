@@ -320,6 +320,12 @@ fn run_command(cmd: Cmd) -> anyhow::Result<()> {
 
 fn main() -> eframe::Result<ExitCode> {
     attach_console();
+    // The release build has no console, so record crashes in a file instead of failing silently.
+    std::panic::set_hook(Box::new(|info| {
+        let path = std::env::temp_dir().join("haycube-crash.log");
+        let _ = std::fs::write(&path, format!("{info}\n"));
+        eprintln!("{info}");
+    }));
     let cli = Cli::parse();
 
     if let Some(cmd) = cli.command {
@@ -338,8 +344,8 @@ fn main() -> eframe::Result<ExitCode> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([760.0, 780.0])
-            .with_min_inner_size([520.0, 520.0])
+            .with_inner_size([720.0, 640.0])
+            .with_min_inner_size([480.0, 420.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

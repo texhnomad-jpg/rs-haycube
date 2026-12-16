@@ -20,6 +20,10 @@ pub struct HayCubeApp {
     run_count: usize,
     rerun: bool,
     elevated: bool,
+    hover_events: usize,
+    drop_batches: usize,
+    drop_items: usize,
+    was_hovering: bool,
 }
 
 impl HayCubeApp {
@@ -38,6 +42,10 @@ impl HayCubeApp {
             run_count: 0,
             rerun: false,
             elevated: crate::is_elevated(),
+            hover_events: 0,
+            drop_batches: 0,
+            drop_items: 0,
+            was_hovering: false,
         }
     }
 
@@ -190,6 +198,8 @@ impl HayCubeApp {
         });
         if !dropped.is_empty() {
             let n = dropped.len();
+            self.drop_batches += 1;
+            self.drop_items += n;
             self.add_inputs(dropped);
             if self.auto_process && !self.running {
                 if !self.log.is_empty() {
@@ -200,8 +210,37 @@ impl HayCubeApp {
             self.log.push(format!("Added {n} dropped item(s)."));
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering && !self.was_hovering {
+            self.hover_events += 1;
+        }
+        self.was_hovering = hovering;
+
+        egui::TopBottomPanel::bottom("log_panel")
+            .resizable(true)
+            .min_height(90.0)
+            .default_height(200.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.weak(format!(
+                    "Drag events seen: hovered {}x, dropped {} batch(es) / {} item(s)",
+                    self.hover_events, self.drop_batches, self.drop_items
+                ));
+                if self.log.is_empty() {
+                    ui.weak("Log: nothing yet. Drop files above, or use Add files.../Add folder...");
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("log")
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for line in &self.log {
+                            ui.monospace(line);
+                        }
+                    });
+            });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+          egui::ScrollArea::vertical().id_salt("main").auto_shrink([false, false]).show(ui, |ui| {
             ui.heading("HayCube");
             ui.label("Haybale packs images into AVIF grids. Sugarcube packs text and tiny files.");
             if self.elevated {
@@ -362,15 +401,7 @@ impl HayCubeApp {
                 ui.add(egui::ProgressBar::new(frac).text(detail.clone()));
             }
 
-            egui::ScrollArea::vertical()
-                .id_salt("log")
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for line in &self.log {
-                        ui.monospace(line);
-                    }
-                });
+          });
         });
     }
 }
