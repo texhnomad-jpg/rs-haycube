@@ -54,6 +54,7 @@ pub fn is_haycube_artifact(path: &Path) -> bool {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     name.ends_with(".scube")
+        || name.ends_with(".sugarcube.json")
         || name.ends_with(".haybale.json")
         || (name.starts_with("haybale_") && name.ends_with(".avif"))
         || name.contains(".haycube_tmp")
@@ -170,11 +171,7 @@ fn classify_one(
         return;
     }
 
-    if ext == "avif" {
-        skipped.push((path, "Already AVIF (skipped)".to_string()));
-    } else {
-        skipped.push((path, "Unsupported or binary file type".to_string()));
-    }
+    skipped.push((path, "Unsupported or binary file type".to_string()));
 }
 
 pub fn normalize_rel(p: &Path) -> String {

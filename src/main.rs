@@ -1,360 +1,262 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-#![allow(dead_code)]
-
 mod avif_decode;
 mod fs_util;
 mod gui;
 mod haybale;
 mod models;
-mod pipeline;
 mod sugarcube;
 
-use clap::{Parser, Subcommand, ValueEnum};
-use models::{GridSize, PackOptions, ProcessMode, ProgressUpdate};
+use crate::gui::{execute_batch, is_inspectable_file, HayCubeApp};
+use crate::haybale::unpack_haybale;
+use crate::models::{GridSize, PackOptions, ProcessMode};
+use crate::sugarcube::extract_sugarcube;
+use anyhow::Result;
+use clap::{Parser, ValueEnum};
+use eframe::egui;
 use std::path::PathBuf;
-use std::process::ExitCode;
-use std::sync::mpsc;
 
-#[derive(Copy, Clone, ValueEnum)]
-enum ModeArg {
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMode {
     Auto,
     Haybale,
     Sugarcube,
 }
 
-#[derive(Copy, Clone, ValueEnum)]
-enum GridArg {
-    #[value(name = "5")]
-    G5,
-    #[value(name = "10")]
-    G10,
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliGrid {
+    #[value(name = "5x5")]
+    Grid5x5,
+    #[value(name = "10x10")]
+    Grid10x10,
 }
 
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(
     name = "haycube",
     version,
-    about = "Drag-and-drop file cruncher: Haybale (AVIF image grids) and Sugarcube (compressed text bundles)",
-    args_conflicts_with_subcommands = true
+    about = "Drag-and-drop Haybale (AVIF grid) & Sugarcube (solid gzip + JSON index) cruncher."
 )]
 struct Cli {
-    #[command(subcommand)]
-    command: Option<Cmd>,
-
-    /// Files or folders to pack (drag them onto the exe to preload the window)
+    /// Files or folders to process (drag-and-drop onto haycube.exe or pass via CLI)
+    #[arg(value_name = "PATHS")]
     paths: Vec<PathBuf>,
 
-    /// Run headless in the terminal instead of opening the window
+    /// Force opening the interactive GUI (even when paths are passed)
+    #[arg(long)]
+    gui: bool,
+
+    /// Force headless CLI mode
     #[arg(long)]
     cli: bool,
 
-    #[arg(long, value_enum, default_value = "auto")]
-    mode: ModeArg,
+    /// Undo / unpack .scube, .sugarcube.json, or .haybale.json files into extracted folders
+    #[arg(long, alias = "unpack")]
+    undo: bool,
 
-    /// Haybale grid size
-    #[arg(long, value_enum, default_value = "5")]
-    grid: GridArg,
+    /// Processing mode
+    #[arg(long, value_enum, default_value_t = CliMode::Auto)]
+    mode: CliMode,
 
-    /// Send successfully packed originals to the Recycle Bin
+    /// Haybale grid layout
+    #[arg(long, value_enum, default_value_t = CliGrid::Grid5x5)]
+    grid: CliGrid,
+
+    /// Tile size in pixels for Haybale
+    #[arg(long, default_value_t = 256)]
+    size: u32,
+
+    /// Crop to fill square (top-anchored) instead of fitting with margin
     #[arg(long)]
-    trash: bool,
+    crop: bool,
 
-    /// Note stored in every index/manifest produced
-    #[arg(long, default_value = "")]
-    note: String,
-
-    /// Tag stored in every index/manifest (repeatable)
-    #[arg(long = "tag")]
-    tags: Vec<String>,
-
-    /// Output folder (default: next to the input)
-    #[arg(long)]
-    out: Option<PathBuf>,
-
+    /// AVIF quality (1-100)
     #[arg(long, default_value_t = 50)]
     quality: u8,
 
+    /// AVIF encode speed (1=slowest/smallest, 10=fastest)
     #[arg(long, default_value_t = 5)]
     speed: u8,
 
-    /// Crop images to fill the whole tile
-    #[arg(long)]
-    crop_fill: bool,
-
-    /// Also pack any other tiny non-binary file (<= 64 KiB) into Sugarcubes
-    #[arg(long)]
-    tiny: bool,
+    /// Send processed originals to Recycle Bin after archive verification
+    #[arg(long, alias = "trash")]
+    send2trash: bool,
 
     /// Max files per Sugarcube
     #[arg(long, default_value_t = 300)]
     max_files: usize,
 
-    /// Max raw MiB per Sugarcube
+    /// Max uncompressed MiB per Sugarcube
     #[arg(long, default_value_t = 8)]
     max_mib: u64,
+
+    /// Also ingest any non-binary tiny file <= --tiny-kb into Sugarcubes
+    #[arg(long)]
+    include_any_tiny: bool,
+
+    /// Size threshold in KB for --include-any-tiny
+    #[arg(long, default_value_t = 64)]
+    tiny_kb: u64,
+
+    /// Optional note attached to archive metadata
+    #[arg(long, default_value = "")]
+    note: String,
+
+    /// Comma-separated tags attached to archive metadata
+    #[arg(long, default_value = "")]
+    tags: String,
+
+    /// Output directory (defaults to source parent folder)
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
-#[derive(Subcommand)]
-enum Cmd {
-    /// List the contents of a .scube
-    List { cube: PathBuf },
-    /// Extract a .scube into a folder (SHA-256 verified)
-    Extract {
-        cube: PathBuf,
-        /// Destination folder (default: a folder named after the cube)
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-    },
-    /// Export a .scube to a standard .zip
-    ExportZip {
-        cube: PathBuf,
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-    },
-    /// Edit the cube note, tags, or one entry's note without recompressing
-    Note {
-        cube: PathBuf,
-        #[arg(long)]
-        cube_note: Option<String>,
-        /// Replace the cube's tags (repeatable)
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-        /// Entry id to annotate (see `list`)
-        #[arg(long, requires = "text")]
-        entry: Option<usize>,
-        /// Note text for --entry
-        #[arg(long)]
-        text: Option<String>,
-    },
-}
+fn main() -> Result<()> {
+    let cli = Cli::parse();
 
-#[cfg(windows)]
-fn attach_console() {
-    // Lets --help and CLI output show up when launched from a terminal,
-    // even though the release build uses the GUI subsystem.
-    extern "system" {
-        fn AttachConsole(process_id: u32) -> i32;
+    // 1. No args or --gui -> launch GUI
+    if (cli.paths.is_empty() && !cli.cli && !cli.undo) || cli.gui {
+        return launch_gui(cli.paths);
     }
-    unsafe {
-        AttachConsole(0xFFFF_FFFF);
-    }
-}
 
-#[cfg(not(windows))]
-fn attach_console() {}
+    // 2. Dropping a single archive/index onto haycube.exe without --undo/--cli -> open Inspector GUI
+    if !cli.cli && !cli.undo && cli.paths.len() == 1 && is_inspectable_file(&cli.paths[0]) {
+        return launch_gui(cli.paths);
+    }
 
-#[cfg(windows)]
-pub fn is_elevated() -> bool {
-    use std::ffi::c_void;
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
-        fn GetTokenInformation(
-            token: *mut c_void,
-            class: u32,
-            info: *mut c_void,
-            len: u32,
-            ret_len: *mut u32,
-        ) -> i32;
+    // 3. Undo / Unpack mode
+    if cli.undo {
+        return run_undo_cli(&cli);
     }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(h: *mut c_void) -> i32;
+
+    // 4. Headless CLI / Explorer drop pack mode
+    let mut opts = PackOptions::default();
+    opts.mode = match cli.mode {
+        CliMode::Auto => ProcessMode::Auto,
+        CliMode::Haybale => ProcessMode::Haybale,
+        CliMode::Sugarcube => ProcessMode::Sugarcube,
+    };
+    opts.grid = match cli.grid {
+        CliGrid::Grid5x5 => GridSize::Grid5x5,
+        CliGrid::Grid10x10 => GridSize::Grid10x10,
+    };
+    opts.tile_size = cli.size;
+    opts.crop_fill = cli.crop;
+    opts.avif_quality = cli.quality;
+    opts.avif_speed = cli.speed;
+    opts.send_to_trash = cli.send2trash;
+    opts.sugarcube_max_files = cli.max_files;
+    opts.sugarcube_max_raw_bytes = cli.max_mib.max(1) * 1024 * 1024;
+    opts.sugarcube_include_any_tiny = cli.include_any_tiny;
+    opts.sugarcube_tiny_threshold_bytes = cli.tiny_kb.max(1) * 1024;
+    opts.batch_note = cli.note;
+    opts.batch_tags = cli
+        .tags
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    opts.output_dir = cli.out;
+
+    let report = execute_batch(&cli.paths, &opts, None);
+
+    if report.images_packed > 0 {
+        println!(
+            "Haybale: {} image(s) | {} KB -> {} KB",
+            report.images_packed,
+            report.images_orig_bytes / 1024,
+            report.images_avif_bytes / 1024
+        );
     }
-    unsafe {
-        let mut token: *mut c_void = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
-            return false;
+    if report.text_files_packed > 0 {
+        println!(
+            "Sugarcube: {} file(s) | {} KB -> {} KB",
+            report.text_files_packed,
+            report.text_orig_bytes / 1024,
+            report.text_cube_bytes / 1024
+        );
+    }
+    for p in &report.haybale_outputs {
+        println!("  Created: {}", p.display());
+    }
+    for p in &report.sugarcube_outputs {
+        println!("  Created: {}", p.display());
+    }
+    if report.trashed_count > 0 {
+        println!("Sent {} original file(s) to Recycle Bin.", report.trashed_count);
+    }
+    if !report.skipped.is_empty() {
+        println!("Skipped {} item(s).", report.skipped.len());
+    }
+    if !report.errors.is_empty() {
+        eprintln!("Errors ({}):", report.errors.len());
+        for (p, err) in &report.errors {
+            eprintln!("  {}: {}", p.display(), err);
         }
-        let mut elevation: u32 = 0;
-        let mut ret: u32 = 0;
-        let ok = GetTokenInformation(token, 20, &mut elevation as *mut u32 as *mut c_void, 4, &mut ret);
-        CloseHandle(token);
-        ok != 0 && elevation != 0
+        std::process::exit(1);
     }
+
+    Ok(())
 }
 
-#[cfg(not(windows))]
-pub fn is_elevated() -> bool {
-    false
-}
+fn run_undo_cli(cli: &Cli) -> Result<()> {
+    let mut had_err = false;
+    for p in &cli.paths {
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let dest = cli
+            .out
+            .clone()
+            .unwrap_or_else(|| p.with_extension("unpacked"));
 
-fn build_options(cli: &Cli) -> PackOptions {
-    PackOptions {
-        mode: match cli.mode {
-            ModeArg::Auto => ProcessMode::Auto,
-            ModeArg::Haybale => ProcessMode::Haybale,
-            ModeArg::Sugarcube => ProcessMode::Sugarcube,
-        },
-        grid: match cli.grid {
-            GridArg::G5 => GridSize::Grid5x5,
-            GridArg::G10 => GridSize::Grid10x10,
-        },
-        avif_quality: cli.quality,
-        avif_speed: cli.speed,
-        crop_fill: cli.crop_fill,
-        sugarcube_include_any_tiny: cli.tiny,
-        sugarcube_max_files: cli.max_files,
-        sugarcube_max_raw_bytes: cli.max_mib.max(1) * 1024 * 1024,
-        send_to_trash: cli.trash,
-        batch_note: cli.note.clone(),
-        batch_tags: cli.tags.clone(),
-        output_dir: cli.out.clone(),
-        ..PackOptions::default()
-    }
-}
-
-fn run_headless(cli: &Cli) -> ExitCode {
-    if cli.paths.is_empty() {
-        eprintln!("No input paths given.");
-        return ExitCode::from(2);
-    }
-    let opts = build_options(cli);
-    let inputs = cli.paths.clone();
-    let (tx, rx) = mpsc::channel();
-
-    let worker = std::thread::spawn(move || {
-        let report = pipeline::run_batch(&inputs, &opts, Some(&tx));
-        let _ = tx.send(ProgressUpdate::Finished(report));
-    });
-
-    let mut final_report = None;
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            ProgressUpdate::Stage(s) | ProgressUpdate::Log(s) => println!("{s}"),
-            ProgressUpdate::Progress { detail, .. } => println!("  {detail}"),
-            ProgressUpdate::Finished(r) => {
-                final_report = Some(r);
-                break;
+        if name.ends_with(".haybale.json") {
+            match unpack_haybale(p, &dest) {
+                Ok(n) => println!("Unpacked {n} Haybale tile(s) to {}", dest.display()),
+                Err(e) => {
+                    eprintln!("Failed unpacking {}: {e}", p.display());
+                    had_err = true;
+                }
             }
-        }
-    }
-    let _ = worker.join();
-
-    match final_report {
-        Some(r) => {
-            println!("---- Done ----");
-            for line in pipeline::summarize(&r) {
-                println!("{line}");
-            }
-            if r.errors.is_empty() {
-                ExitCode::SUCCESS
+        } else if name.ends_with(".scube") || name.ends_with(".sugarcube.json") {
+            let scube_path = if name.ends_with(".sugarcube.json") {
+                p.with_extension("").with_extension("scube")
             } else {
-                ExitCode::from(1)
+                p.clone()
+            };
+            match extract_sugarcube(&scube_path, &dest, None) {
+                Ok(n) => println!("Unpacked {n} Sugarcube file(s) to {}", dest.display()),
+                Err(e) => {
+                    eprintln!("Failed unpacking {}: {e}", scube_path.display(),);
+                    had_err = true;
+                }
             }
+        } else {
+            eprintln!("Not a .scube, .sugarcube.json, or .haybale.json: {}", p.display());
+            had_err = true;
         }
-        None => ExitCode::from(1),
     }
-}
-
-fn run_command(cmd: Cmd) -> anyhow::Result<()> {
-    match cmd {
-        Cmd::List { cube } => {
-            let m = sugarcube::read_sugarcube_manifest(&cube)?;
-            println!(
-                "{} file(s), {} raw -> {} compressed ({} duplicate(s) stored once)",
-                m.total_files,
-                pipeline::human_bytes(m.total_raw_bytes),
-                pipeline::human_bytes(m.compressed_payload_bytes),
-                m.deduplicated_count
-            );
-            if !m.cube_note.is_empty() {
-                println!("Note: {}", m.cube_note);
-            }
-            if !m.tags.is_empty() {
-                println!("Tags: {}", m.tags.join(", "));
-            }
-            for e in &m.entries {
-                let note = if e.note.is_empty() {
-                    String::new()
-                } else {
-                    format!("  # {}", e.note)
-                };
-                println!(
-                    "[{:>4}] {:>10}  {}{}",
-                    e.id,
-                    pipeline::human_bytes(e.raw_size),
-                    e.rel_path,
-                    note
-                );
-            }
-        }
-        Cmd::Extract { cube, out } => {
-            let dest = out.unwrap_or_else(|| cube.with_extension(""));
-            let n = sugarcube::extract_sugarcube(&cube, &dest, None)?;
-            println!("Extracted {n} file(s) to {}", dest.display());
-        }
-        Cmd::ExportZip { cube, out } => {
-            let zip = out.unwrap_or_else(|| cube.with_extension("zip"));
-            sugarcube::export_sugarcube_to_zip(&cube, &zip)?;
-            println!("Wrote {}", zip.display());
-        }
-        Cmd::Note {
-            cube,
-            cube_note,
-            tags,
-            entry,
-            text,
-        } => {
-            let mut m = sugarcube::read_sugarcube_manifest(&cube)?;
-            if let Some(n) = cube_note {
-                m.cube_note = n;
-            }
-            if !tags.is_empty() {
-                m.tags = tags;
-            }
-            if let (Some(id), Some(t)) = (entry, text) {
-                let e = m
-                    .entries
-                    .iter_mut()
-                    .find(|e| e.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("No entry with id {id}"))?;
-                e.note = t;
-            }
-            sugarcube::update_sugarcube_metadata(&cube, &m)?;
-            println!("Updated {}", cube.display());
-        }
+    if had_err {
+        std::process::exit(1);
     }
     Ok(())
 }
 
-fn main() -> eframe::Result<ExitCode> {
-    attach_console();
-    // The release build has no console, so record crashes in a file instead of failing silently.
-    std::panic::set_hook(Box::new(|info| {
-        let path = std::env::temp_dir().join("haycube-crash.log");
-        let _ = std::fs::write(&path, format!("{info}\n"));
-        eprintln!("{info}");
-    }));
-    let cli = Cli::parse();
-
-    if let Some(cmd) = cli.command {
-        return Ok(match run_command(cmd) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("Error: {e:#}");
-                ExitCode::from(1)
-            }
-        });
-    }
-
-    if cli.cli {
-        return Ok(run_headless(&cli));
-    }
-
+fn launch_gui(initial_paths: Vec<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([720.0, 640.0])
-            .with_min_inner_size([480.0, 420.0])
+            .with_inner_size([1020.0, 720.0])
+            .with_min_inner_size([760.0, 540.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    let initial = cli.paths.clone();
+
     eframe::run_native(
-        "HayCube",
+        "HayCube - Haybale & Sugarcube Archiver",
         options,
-        Box::new(move |_cc| Ok(Box::new(gui::HayCubeApp::new(initial)))),
-    )?;
-    Ok(ExitCode::SUCCESS)
+        Box::new(move |_cc| Ok(Box::new(HayCubeApp::new(initial_paths)))),
+    )
+    .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
+
+    Ok(())
 }

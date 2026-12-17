@@ -216,7 +216,7 @@ pub fn run_haybale_batch(
             let sha_short = hash[..12.min(hash.len())].to_string();
 
             let img = crate::avif_decode::load_image(&raw_bytes)
-                .map_err(|e| (df.abs_path.clone(), format!("Decode failed: {e:#}"), false))?;
+                .map_err(|e| (df.abs_path.clone(), format!("Decode failed: {e}"), false))?;
             let (orig_w, orig_h) = img.dimensions();
             let (tile, has_alpha) = render_tile(&img, opts);
             let orig_name = df
@@ -424,6 +424,44 @@ pub fn load_haybale_index(path: &Path) -> Result<HaybaleIndex> {
 pub fn save_haybale_index(path: &Path, idx: &HaybaleIndex) -> Result<()> {
     let json_bytes = serde_json::to_vec_pretty(idx)?;
     write_non_indexed_bytes(path, &json_bytes)
+}
+
+/// Unpacks a Haybale (`.haybale.json` + `.avif` atlas) back into individual PNG tiles
+/// using the built-in pure-Rust AVIF decoder.
+pub fn unpack_haybale(index_path: &Path, dest_dir: &Path) -> Result<usize> {
+    let idx = load_haybale_index(index_path)?;
+    let parent = index_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let atlas_path = parent.join(&idx.atlas_file);
+    if !atlas_path.exists() {
+        anyhow::bail!("Atlas file not found: {}", atlas_path.display());
+    }
+
+    let avif_bytes = fs::read(&atlas_path)
+        .with_context(|| format!("Failed reading atlas {}", atlas_path.display()))?;
+    let atlas_img = crate::avif_decode::decode_avif(&avif_bytes)
+        .context("Failed decoding Haybale AVIF atlas")?
+        .to_rgba8();
+
+    fs::create_dir_all(dest_dir)?;
+    let mut extracted = 0usize;
+    for tile in &idx.tiles {
+        if tile.x + tile.w > atlas_img.width() || tile.y + tile.h > atlas_img.height() {
+            continue;
+        }
+        let sub = imageops::crop_imm(&atlas_img, tile.x, tile.y, tile.w, tile.h).to_image();
+        let safe_rel = crate::sugarcube::sanitize_rel_path(&tile.original_rel_path);
+        let mut target = dest_dir.join(safe_rel);
+        target.set_extension("png");
+        if let Some(p) = target.parent() {
+            fs::create_dir_all(p)?;
+        }
+        DynamicImage::ImageRgba8(sub).save(&target)?;
+        extracted += 1;
+    }
+    Ok(extracted)
 }
 
 #[cfg(test)]

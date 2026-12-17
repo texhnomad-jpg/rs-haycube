@@ -203,8 +203,12 @@ pub fn run_sugarcube_batch(
         let compressed_manifest = gzip_compress(&manifest_json)?;
 
         let cube_path = unique_scube_path(out_dir, &stamp, cube_num);
+        let json_path = cube_path.with_extension("sugarcube.json");
         let assembled = assemble_scube(&compressed_manifest, &compressed_payload)?;
         write_non_indexed_bytes(&cube_path, &assembled)?;
+
+        let pretty_json = serde_json::to_vec_pretty(&manifest)?;
+        write_non_indexed_bytes(&json_path, &pretty_json)?;
 
         // Round-trip sanity check before marking originals safe to trash
         let _verified = read_sugarcube_manifest(&cube_path)
@@ -214,6 +218,7 @@ pub fn run_sugarcube_batch(
         outcome.orig_bytes += chunk_orig_bytes;
         outcome.cube_bytes += cube_file_size;
         outcome.created_files.push(cube_path);
+        outcome.created_files.push(json_path);
         outcome.processed_originals.extend(chunk_originals);
     }
 
@@ -310,12 +315,17 @@ fn read_sugarcube_full(path: &Path) -> Result<(SugarcubeManifest, Vec<u8>)> {
 }
 
 /// Updates the cube note, tags, and per-entry notes without recompressing the payload.
+/// Also updates the companion `.sugarcube.json` index file.
 pub fn update_sugarcube_metadata(path: &Path, updated: &SugarcubeManifest) -> Result<()> {
     let (_old_manifest, compressed_payload) = read_sugarcube_full(path)?;
     let manifest_json = serde_json::to_vec(updated)?;
     let compressed_manifest = gzip_compress(&manifest_json)?;
     let assembled = assemble_scube(&compressed_manifest, &compressed_payload)?;
-    write_non_indexed_bytes(path, &assembled)
+    write_non_indexed_bytes(path, &assembled)?;
+    let json_path = path.with_extension("sugarcube.json");
+    let pretty_json = serde_json::to_vec_pretty(updated)?;
+    write_non_indexed_bytes(&json_path, &pretty_json)?;
+    Ok(())
 }
 
 pub fn read_sugarcube_entry_bytes(path: &Path, entry_id: usize) -> Result<(SugarcubeEntry, Vec<u8>)> {
@@ -484,8 +494,10 @@ mod tests {
         opts.batch_tags = vec!["scripts".into()];
 
         let out = run_sugarcube_batch(&files, &tmp, &opts, None).unwrap();
-        assert_eq!(out.created_files.len(), 1);
+        assert_eq!(out.created_files.len(), 2);
         let scube_path = &out.created_files[0];
+        let json_path = &out.created_files[1];
+        assert!(json_path.exists());
 
         let mut manifest = read_sugarcube_manifest(scube_path).unwrap();
         assert_eq!(manifest.total_files, 3);
