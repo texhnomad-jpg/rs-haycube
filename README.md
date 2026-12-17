@@ -2,6 +2,9 @@
 
 Drag-and-drop Rust file cruncher built to keep Windows Search Indexer bloat down while preserving thumbnails and tiny text/script files in compact, searchable archives.
 
+<img width="1272" height="927" alt="image" src="https://github.com/user-attachments/assets/426a68f4-5656-45c9-88f0-8ef001b948db" />
+
+
 ## Features
 
 1. **Staging Queue GUI (`haycube.exe`)**
